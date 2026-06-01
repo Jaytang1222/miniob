@@ -65,6 +65,12 @@ public:
 
   int record_size() const;
 
+  // ALTER TABLE 相关方法
+  RC add_field(const FieldMeta &field);
+  RC drop_field(const char *field_name);
+  RC rename_field(const char *old_name, const char *new_name);
+  RC modify_field(const char *field_name, const FieldMeta &new_field);
+
 public:
   int  serialize(ostream &os) const override;
   int  deserialize(istream &is) override;

@@ -176,6 +176,122 @@ RC Db::create_table(const char *table_name, span<const AttrInfoSqlNode> attribut
   return RC::SUCCESS;
 }
 
+RC Db::drop_table(const char *table_name)
+{
+  // 1. 检查表是否存在
+  auto iter = opened_tables_.find(table_name);
+  if (iter == opened_tables_.end()) {
+    LOG_WARN("Table '%s' does not exist.", table_name);
+    return RC::SCHEMA_TABLE_NOT_EXIST;
+  }
+
+  // 2. 获取 Table 对象
+  Table *table = iter->second;
+
+  // 3. 从映射中移除（但还不删除对象，因为可能还需要用到表的信息）
+  opened_tables_.erase(iter);
+
+  // 4. 删除表的物理文件
+  RC rc = RC::SUCCESS;
+
+  // 4.1 删除元数据文件 (.table)
+  string table_meta_file_path = table_meta_file(path_.c_str(), table_name);
+  if (filesystem::exists(table_meta_file_path)) {
+    error_code ec;
+    filesystem::remove(table_meta_file_path, ec);
+    if (ec) {
+      LOG_ERROR("Failed to remove table meta file. table=%s, file=%s, error=%s",
+                table_name, table_meta_file_path.c_str(), ec.message().c_str());
+      rc = RC::FILE_REMOVE;
+    } else {
+      LOG_INFO("Successfully removed table meta file. table=%s, file=%s", table_name, table_meta_file_path.c_str());
+    }
+  }
+
+  // 4.2 删除数据文件 (.data)
+  string table_data_file_path = table_data_file(path_.c_str(), table_name);
+  if (filesystem::exists(table_data_file_path)) {
+    error_code ec;
+    filesystem::remove(table_data_file_path, ec);
+    if (ec) {
+      LOG_ERROR("Failed to remove table data file. table=%s, file=%s, error=%s",
+                table_name, table_data_file_path.c_str(), ec.message().c_str());
+      rc = RC::FILE_REMOVE;
+    } else {
+      LOG_INFO("Successfully removed table data file. table=%s, file=%s", table_name, table_data_file_path.c_str());
+    }
+  }
+
+  // 4.3 删除 LOB 文件 (.lob) - 如果存在
+  string table_lob_file_path = table_lob_file(path_.c_str(), table_name);
+  if (filesystem::exists(table_lob_file_path)) {
+    error_code ec;
+    filesystem::remove(table_lob_file_path, ec);
+    if (ec) {
+      LOG_ERROR("Failed to remove table lob file. table=%s, file=%s, error=%s",
+                table_name, table_lob_file_path.c_str(), ec.message().c_str());
+      rc = RC::FILE_REMOVE;
+    } else {
+      LOG_INFO("Successfully removed table lob file. table=%s, file=%s", table_name, table_lob_file_path.c_str());
+    }
+  }
+
+  // 4.4 删除索引文件 (.index) - 需要遍历所有可能的索引文件
+  // 索引文件的命名格式: <table_name>-<index_name>.index
+  // 我们需要列出目录中所有匹配的索引文件
+  try {
+    string index_pattern = string(table_name) + "-";
+    for (const auto &entry : filesystem::directory_iterator(path_)) {
+      if (entry.is_regular_file()) {
+        string filename = entry.path().filename().string();
+        // 检查是否是该表的索引文件
+        if (filename.find(index_pattern) == 0 && filename.find(TABLE_INDEX_SUFFIX) != string::npos) {
+          error_code ec;
+          filesystem::remove(entry.path(), ec);
+          if (ec) {
+            LOG_ERROR("Failed to remove index file. table=%s, file=%s, error=%s",
+                      table_name, entry.path().c_str(), ec.message().c_str());
+            rc = RC::FILE_REMOVE;
+          } else {
+            LOG_INFO("Successfully removed index file. table=%s, file=%s", table_name, entry.path().c_str());
+          }
+        }
+      }
+    }
+  } catch (const filesystem::filesystem_error &e) {
+    LOG_ERROR("Failed to iterate directory for index files. table=%s, error=%s", table_name, e.what());
+    rc = RC::FILE_REMOVE;
+  }
+
+  // 4.5 如果是 LSM 表，删除 LSM 相关文件
+  // LSM 文件通常存储在 <db_path>/lsm/<table_name>/ 目录下
+  if (get_storage_engine() == StorageEngine::LSM) {
+    filesystem::path lsm_table_path = filesystem::path(path_) / "lsm" / table_name;
+    if (filesystem::exists(lsm_table_path)) {
+      error_code ec;
+      filesystem::remove_all(lsm_table_path, ec);
+      if (ec) {
+        LOG_ERROR("Failed to remove LSM directory. table=%s, path=%s, error=%s",
+                  table_name, lsm_table_path.c_str(), ec.message().c_str());
+        rc = RC::FILE_REMOVE;
+      } else {
+        LOG_INFO("Successfully removed LSM directory. table=%s, path=%s", table_name, lsm_table_path.c_str());
+      }
+    }
+  }
+
+  // 5. 删除 Table 对象，释放内存
+  delete table;
+
+  if (rc == RC::SUCCESS) {
+    LOG_INFO("Drop table success. table name=%s", table_name);
+  } else {
+    LOG_WARN("Drop table completed with errors. table name=%s, rc=%s", table_name, strrc(rc));
+  }
+
+  return rc;
+}
+
 Table *Db::find_table(const char *table_name) const
 {
   unordered_map<string, Table *>::const_iterator iter = opened_tables_.find(table_name);

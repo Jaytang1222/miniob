@@ -14,6 +14,9 @@ See the Mulan PSL v2 for more details. */
 #include "storage/index/bplus_tree_index.h"
 #include "storage/common/meta_util.h"
 #include "storage/db/db.h"
+#include <unistd.h>
+#include <errno.h>
+#include <string.h>
 
 
 HeapTableEngine::~HeapTableEngine()
@@ -265,6 +268,55 @@ RC HeapTableEngine::sync()
   rc = data_buffer_pool_->flush_all_pages();
   LOG_INFO("Sync table over. table=%s", table_meta_->name());
   return rc;
+}
+
+RC HeapTableEngine::rebuild_data_file()
+{
+  // 关闭当前的数据文件
+  if (record_handler_ != nullptr) {
+    delete record_handler_;
+    record_handler_ = nullptr;
+  }
+
+  if (data_buffer_pool_ != nullptr) {
+    data_buffer_pool_->close_file();
+    data_buffer_pool_ = nullptr;
+  }
+
+  // 删除旧的数据文件
+  string data_file = table_data_file(db_->path().c_str(), table_meta_->name());
+  if (unlink(data_file.c_str()) != 0 && errno != ENOENT) {
+    LOG_WARN("Failed to delete old data file: %s, errno=%d:%s", data_file.c_str(), errno, strerror(errno));
+    // 继续执行，尝试创建新文件
+  }
+
+  // 重新创建数据文件
+  BufferPoolManager &bpm = db_->buffer_pool_manager();
+  RC rc = bpm.create_file(data_file.c_str());
+  if (rc != RC::SUCCESS) {
+    LOG_ERROR("Failed to create new data file: %s, rc=%s", data_file.c_str(), strrc(rc));
+    return rc;
+  }
+
+  // 重新打开数据文件
+  rc = bpm.open_file(db_->log_handler(), data_file.c_str(), data_buffer_pool_);
+  if (rc != RC::SUCCESS) {
+    LOG_ERROR("Failed to open new data file: %s, rc=%s", data_file.c_str(), strrc(rc));
+    return rc;
+  }
+
+  // 重新初始化record_handler
+  record_handler_ = new RecordFileHandler(table_meta_->storage_format());
+  rc = record_handler_->init(*data_buffer_pool_, db_->log_handler(), table_meta_, table_->lob_handler());
+  if (rc != RC::SUCCESS) {
+    LOG_ERROR("Failed to init record handler for new data file: %s, rc=%s", data_file.c_str(), strrc(rc));
+    delete record_handler_;
+    record_handler_ = nullptr;
+    return rc;
+  }
+
+  LOG_INFO("Successfully rebuilt data file for table: %s", table_meta_->name());
+  return RC::SUCCESS;
 }
 
 Index *HeapTableEngine::find_index(const char *index_name) const

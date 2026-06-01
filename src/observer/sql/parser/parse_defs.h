@@ -173,6 +173,33 @@ struct DropTableSqlNode
 };
 
 /**
+ * @brief ALTER TABLE 操作类型
+ * @ingroup SQLParser
+ * @details 定义了 ALTER TABLE 支持的各种操作类型
+ */
+enum class AlterTableAction
+{
+  ADD_COLUMN,     ///< 添加字段
+  DROP_COLUMN,    ///< 删除字段
+  RENAME_COLUMN,  ///< 重命名字段
+  MODIFY_COLUMN,  ///< 修改字段类型或长度
+};
+
+/**
+ * @brief 描述一个 alter table 语句
+ * @ingroup SQLParser
+ * @details ALTER TABLE 用于修改已存在表的结构，包括添加、删除、重命名、修改字段等操作
+ */
+struct AlterTableSqlNode
+{
+  string           relation_name;   ///< 要修改的表名
+  AlterTableAction action;          ///< 操作类型（ADD/DROP/RENAME/MODIFY）
+  AttrInfoSqlNode  attr_info;       ///< 新字段信息（用于 ADD_COLUMN 和 MODIFY_COLUMN）
+  string           old_attr_name;   ///< 旧字段名（用于 DROP_COLUMN、RENAME_COLUMN 和 MODIFY_COLUMN）
+  string           new_attr_name;   ///< 新字段名（用于 RENAME_COLUMN）
+};
+
+/**
  * @brief 描述一个analyze table语句
  * @ingroup SQLParser
  */
@@ -284,7 +311,8 @@ enum SqlCommandFlag
   SCF_SYNC,
   SCF_SHOW_TABLES,
   SCF_DESC_TABLE,
-  SCF_BEGIN,  ///< 事务开始语句，可以在这里扩展只读事务
+  SCF_ALTER_TABLE,   ///< ALTER TABLE 语句
+  SCF_BEGIN,         ///< 事务开始语句，可以在这里扩展只读事务
   SCF_COMMIT,
   SCF_CLOG_SYNC,
   SCF_ROLLBACK,
@@ -314,6 +342,7 @@ public:
   CreateIndexSqlNode  create_index;
   DropIndexSqlNode    drop_index;
   DescTableSqlNode    desc_table;
+  AlterTableSqlNode   alter_table;   ///< ALTER TABLE 语句的解析结果
   LoadDataSqlNode     load_data;
   ExplainSqlNode      explain;
   SetVariableSqlNode  set_variable;

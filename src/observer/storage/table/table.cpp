@@ -297,3 +297,479 @@ RC Table::sync()
 {
   return engine_->sync();
 }
+
+
+// ALTER TABLE 相关方法实现
+
+RC Table::alter_table_add_column(const FieldMeta &field_meta)
+{
+  // 注意：MiniOB 使用定长记录存储，每个页面的 record_size 是固定的
+  // ADD COLUMN 需要重建整个表的数据文件
+
+  // 1. 先收集并删除所有现有记录，然后更新元数据，最后插入扩展后的记录
+  RC rc = migrate_data_for_add_column(field_meta);
+  if (rc != RC::SUCCESS) {
+    LOG_WARN("Failed to migrate data for add column");
+    return rc;
+  }
+
+  // 2. 持久化元数据
+  rc = sync();
+  if (rc != RC::SUCCESS) {
+    LOG_WARN("Failed to sync table meta after adding column");
+    return rc;
+  }
+
+  LOG_INFO("Successfully added column '%s' to table '%s'", field_meta.name(), name());
+  return RC::SUCCESS;
+}
+
+RC Table::alter_table_drop_column(const char *field_name)
+{
+  // 保存旧的 TableMeta 用于回滚
+  TableMeta old_meta = table_meta_;
+
+  // 1. 更新 TableMeta
+  RC rc = table_meta_.drop_field(field_name);
+  if (rc != RC::SUCCESS) {
+    LOG_WARN("Failed to drop field from table meta");
+    return rc;
+  }
+
+  // 2. 数据迁移：重新组织记录数据
+  rc = migrate_data_for_drop_column(old_meta);
+  if (rc != RC::SUCCESS) {
+    LOG_WARN("Failed to migrate data for drop column");
+    // 回滚元数据修改
+    table_meta_ = old_meta;
+    return rc;
+  }
+
+  // 3. 持久化元数据
+  rc = sync();
+  if (rc != RC::SUCCESS) {
+    LOG_WARN("Failed to sync table meta after dropping column");
+    return rc;
+  }
+
+  LOG_INFO("Successfully dropped column '%s' from table '%s'", field_name, name());
+  return RC::SUCCESS;
+}
+
+RC Table::alter_table_rename_column(const char *old_name, const char *new_name)
+{
+  // 1. 更新 TableMeta
+  RC rc = table_meta_.rename_field(old_name, new_name);
+  if (rc != RC::SUCCESS) {
+    LOG_WARN("Failed to rename field in table meta");
+    return rc;
+  }
+
+  // 2. 重命名不需要数据迁移，只需要持久化元数据
+  rc = sync();
+  if (rc != RC::SUCCESS) {
+    LOG_WARN("Failed to sync table meta after renaming column");
+    return rc;
+  }
+
+  LOG_INFO("Successfully renamed column '%s' to '%s' in table '%s'", old_name, new_name, name());
+  return RC::SUCCESS;
+}
+
+RC Table::alter_table_modify_column(const char *field_name, const FieldMeta &new_field_meta)
+{
+  // 保存旧的 TableMeta 用于回滚
+  TableMeta old_meta = table_meta_;
+
+  // 1. 更新 TableMeta
+  RC rc = table_meta_.modify_field(field_name, new_field_meta);
+  if (rc != RC::SUCCESS) {
+    LOG_WARN("Failed to modify field in table meta");
+    return rc;
+  }
+
+  // 2. 数据迁移：转换字段类型和长度
+  rc = migrate_data_for_modify_column(old_meta, field_name);
+  if (rc != RC::SUCCESS) {
+    LOG_WARN("Failed to migrate data for modify column");
+    // 回滚元数据修改
+    table_meta_ = old_meta;
+    return rc;
+  }
+
+  // 3. 持久化元数据
+  rc = sync();
+  if (rc != RC::SUCCESS) {
+    LOG_WARN("Failed to sync table meta after modifying column");
+    return rc;
+  }
+
+  LOG_INFO("Successfully modified column '%s' in table '%s'", field_name, name());
+  return RC::SUCCESS;
+}
+
+// 数据迁移辅助方法
+
+RC Table::migrate_data_for_add_column(const FieldMeta &new_field)
+{
+  // MiniOB 使用定长记录，每个页面的 record_size 是固定的
+  // 因此 ADD COLUMN 需要重建数据文件：收集旧数据 -> 删除数据文件 -> 更新元数据 -> 重建数据文件 -> 插入新数据
+  
+  // 1. 保存旧的TableMeta信息
+  TableMeta old_meta = table_meta_;
+  
+  // 2. 收集所有现有记录
+  RecordScanner *scanner = nullptr;
+  RC             rc      = get_record_scanner(scanner, nullptr, ReadWriteMode::READ_ONLY);
+  if (rc != RC::SUCCESS) {
+    LOG_WARN("Failed to get record scanner");
+    return rc;
+  }
+
+  rc = scanner->open_scan();
+  if (rc != RC::SUCCESS) {
+    LOG_WARN("Failed to open scan");
+    delete scanner;
+    return rc;
+  }
+
+  // 收集所有现有记录的数据
+  vector<char *> old_records;
+  Record old_record;
+  while (RC::SUCCESS == (rc = scanner->next(old_record))) {
+    char *record_data = (char *)malloc(old_meta.record_size());
+    if (record_data == nullptr) {
+      LOG_WARN("Failed to allocate memory for old record");
+      scanner->close_scan();
+      delete scanner;
+      // 清理已分配的内存
+      for (char *data : old_records) {
+        free(data);
+      }
+      return RC::NOMEM;
+    }
+    memcpy(record_data, old_record.data(), old_meta.record_size());
+    old_records.push_back(record_data);
+  }
+
+  scanner->close_scan();
+  delete scanner;
+
+  if (rc != RC::RECORD_EOF) {
+    LOG_WARN("Failed to scan records");
+    // 清理已分配的内存
+    for (char *data : old_records) {
+      free(data);
+    }
+    return rc;
+  }
+
+  // 3. 更新元数据（添加新字段）
+  rc = table_meta_.add_field(new_field);
+  if (rc != RC::SUCCESS) {
+    LOG_WARN("Failed to add field to table meta");
+    // 清理已分配的内存
+    for (char *data : old_records) {
+      free(data);
+    }
+    return rc;
+  }
+
+  // 获取更新后的字段元数据（包含正确的offset）
+  const FieldMeta *added_field = table_meta_.field(new_field.name());
+  if (added_field == nullptr) {
+    LOG_WARN("Failed to get added field meta");
+    // 清理已分配的内存
+    for (char *data : old_records) {
+      free(data);
+    }
+    return RC::INTERNAL;
+  }
+
+  // 4. 关闭并重建数据文件
+  rc = engine_->rebuild_data_file();
+  if (rc != RC::SUCCESS) {
+    LOG_WARN("Failed to rebuild data file");
+    // 清理已分配的内存
+    for (char *data : old_records) {
+      free(data);
+    }
+    return rc;
+  }
+
+  // 5. 插入扩展后的记录
+  int new_record_size = table_meta_.record_size();
+  
+  for (size_t i = 0; i < old_records.size(); i++) {
+    // 创建新记录数据
+    char *new_record_data = (char *)malloc(new_record_size);
+    if (new_record_data == nullptr) {
+      LOG_WARN("Failed to allocate memory for new record");
+      // 清理已分配的内存
+      for (char *data : old_records) {
+        free(data);
+      }
+      return RC::NOMEM;
+    }
+    
+    // 初始化整个记录为0
+    memset(new_record_data, 0, new_record_size);
+    
+    // 按字段复制数据（使用新旧TableMeta的字段映射）
+    for (int j = 0; j < table_meta_.field_num(); j++) {
+      const FieldMeta *new_field_meta = table_meta_.field(j);
+      const FieldMeta *old_field_meta = old_meta.field(new_field_meta->name());
+      
+      if (old_field_meta != nullptr) {
+        // 字段在旧记录中存在，复制数据
+        memcpy(new_record_data + new_field_meta->offset(), 
+               old_records[i] + old_field_meta->offset(), 
+               new_field_meta->len());
+      }
+      // 如果字段不存在（即新添加的字段），已经通过memset初始化为0
+    }
+
+    // 创建 Record 对象并插入
+    Record new_record;
+    new_record.set_data_owner(new_record_data, new_record_size);
+    
+    rc = insert_record(new_record);
+    if (rc != RC::SUCCESS) {
+      LOG_WARN("Failed to insert migrated record %zu", i);
+      // 清理已分配的内存
+      for (char *data : old_records) {
+        free(data);
+      }
+      return rc;
+    }
+  }
+
+  // 清理旧记录的内存
+  for (char *data : old_records) {
+    free(data);
+  }
+
+  LOG_INFO("Migrated %zu records for add column '%s', added %d bytes to each record", 
+           old_records.size(), added_field->name(), added_field->len());
+  return RC::SUCCESS;
+}
+
+RC Table::migrate_data_for_drop_column(const TableMeta &old_meta)
+{
+  // DROP COLUMN 需要重建数据文件，因为记录大小改变了
+  // 策略：收集旧数据 -> 关闭并删除数据文件 -> 重新创建数据文件 -> 插入新数据
+  
+  // 1. 收集所有现有记录
+  RecordScanner *scanner = nullptr;
+  RC             rc      = get_record_scanner(scanner, nullptr, ReadWriteMode::READ_ONLY);
+  if (rc != RC::SUCCESS) {
+    LOG_WARN("Failed to get record scanner");
+    return rc;
+  }
+
+  rc = scanner->open_scan();
+  if (rc != RC::SUCCESS) {
+    LOG_WARN("Failed to open scan");
+    delete scanner;
+    return rc;
+  }
+
+  // 收集所有现有记录的数据
+  vector<char *> old_records;
+  Record old_record;
+  while (RC::SUCCESS == (rc = scanner->next(old_record))) {
+    char *record_data = (char *)malloc(old_meta.record_size());
+    if (record_data == nullptr) {
+      LOG_WARN("Failed to allocate memory for old record");
+      scanner->close_scan();
+      delete scanner;
+      // 清理已分配的内存
+      for (char *data : old_records) {
+        free(data);
+      }
+      return RC::NOMEM;
+    }
+    memcpy(record_data, old_record.data(), old_meta.record_size());
+    old_records.push_back(record_data);
+  }
+
+  scanner->close_scan();
+  delete scanner;
+
+  if (rc != RC::RECORD_EOF) {
+    LOG_WARN("Failed to scan records");
+    // 清理已分配的内存
+    for (char *data : old_records) {
+      free(data);
+    }
+    return rc;
+  }
+
+  // 2. 关闭并重建数据文件
+  rc = engine_->rebuild_data_file();
+  if (rc != RC::SUCCESS) {
+    LOG_WARN("Failed to rebuild data file");
+    // 清理已分配的内存
+    for (char *data : old_records) {
+      free(data);
+    }
+    return rc;
+  }
+
+  // 3. 插入缩小后的记录
+  int new_record_size = table_meta_.record_size();
+  
+  for (size_t i = 0; i < old_records.size(); i++) {
+    // 创建新记录数据
+    char *new_record_data = (char *)malloc(new_record_size);
+    if (new_record_data == nullptr) {
+      LOG_WARN("Failed to allocate memory for new record");
+      // 清理已分配的内存
+      for (char *data : old_records) {
+        free(data);
+      }
+      return RC::NOMEM;
+    }
+    
+    // 初始化整个记录为0
+    memset(new_record_data, 0, new_record_size);
+    
+    // 按字段复制数据（使用新旧TableMeta的字段映射）
+    for (int j = 0; j < table_meta_.field_num(); j++) {
+      const FieldMeta *new_field_meta = table_meta_.field(j);
+      const FieldMeta *old_field_meta = old_meta.field(new_field_meta->name());
+      
+      if (old_field_meta != nullptr) {
+        // 字段在旧记录中存在，复制数据
+        memcpy(new_record_data + new_field_meta->offset(), 
+               old_records[i] + old_field_meta->offset(), 
+               new_field_meta->len());
+      }
+    }
+
+    // 创建 Record 对象并插入
+    Record new_record;
+    new_record.set_data_owner(new_record_data, new_record_size);
+    
+    rc = insert_record(new_record);
+    if (rc != RC::SUCCESS) {
+      LOG_WARN("Failed to insert migrated record %zu", i);
+      // 清理已分配的内存
+      for (char *data : old_records) {
+        free(data);
+      }
+      return rc;
+    }
+  }
+
+  // 清理旧记录的内存
+  for (char *data : old_records) {
+    free(data);
+  }
+
+  LOG_INFO("Migrated %zu records for drop column, new record size=%d", 
+           old_records.size(), table_meta_.record_size());
+  return RC::SUCCESS;
+}
+
+RC Table::migrate_data_for_modify_column(const TableMeta &old_meta, const char *field_name)
+{
+  // 获取记录扫描器
+  RecordScanner *scanner = nullptr;
+  RC             rc      = get_record_scanner(scanner, nullptr, ReadWriteMode::READ_WRITE);
+  if (rc != RC::SUCCESS) {
+    LOG_WARN("Failed to get record scanner");
+    return rc;
+  }
+
+  rc = scanner->open_scan();
+  if (rc != RC::SUCCESS) {
+    LOG_WARN("Failed to open scan");
+    delete scanner;
+    return rc;
+  }
+
+  // 获取旧字段和新字段的元数据
+  const FieldMeta *old_field = old_meta.field(field_name);
+  const FieldMeta *new_field = table_meta_.field(field_name);
+
+  if (old_field == nullptr || new_field == nullptr) {
+    LOG_WARN("Field '%s' not found in old or new meta", field_name);
+    scanner->close_scan();
+    delete scanner;
+    return RC::SCHEMA_FIELD_NOT_EXIST;
+  }
+
+  // 收集所有需要更新的记录
+  vector<Record> records_to_update;
+  Record         old_record;
+  while (RC::SUCCESS == (rc = scanner->next(old_record))) {
+    // 创建新记录，大小为新的 record_size
+    Record new_record;
+    rc = new_record.new_record(table_meta_.record_size());
+    if (rc != RC::SUCCESS) {
+      LOG_WARN("Failed to allocate new record");
+      scanner->close_scan();
+      delete scanner;
+      return rc;
+    }
+
+    // 根据新的 TableMeta 重新组织数据
+    for (int i = 0; i < table_meta_.field_num(); i++) {
+      const FieldMeta *cur_new_field = table_meta_.field(i);
+      const FieldMeta *cur_old_field = old_meta.field(cur_new_field->name());
+
+      if (cur_old_field != nullptr) {
+        if (strcmp(cur_new_field->name(), field_name) == 0) {
+          // 这是被修改的字段，需要进行数据转换
+          // 简化实现：如果新长度更大，复制旧数据并填充 0；如果更小，截断数据
+          int copy_len = (old_field->len() < new_field->len()) ? old_field->len() : new_field->len();
+          memcpy(new_record.data() + new_field->offset(), old_record.data() + old_field->offset(), copy_len);
+
+          // 如果新长度更大，填充剩余部分为 0
+          if (new_field->len() > old_field->len()) {
+            memset(new_record.data() + new_field->offset() + copy_len, 0, new_field->len() - old_field->len());
+          }
+        } else {
+          // 其他字段，直接复制
+          memcpy(new_record.data() + cur_new_field->offset(), old_record.data() + cur_old_field->offset(),
+              cur_new_field->len());
+        }
+      } else {
+        // 字段不存在于旧记录中
+        memset(new_record.data() + cur_new_field->offset(), 0, cur_new_field->len());
+      }
+    }
+
+    // 保存 RID
+    new_record.set_rid(old_record.rid());
+    records_to_update.push_back(std::move(new_record));
+  }
+
+  scanner->close_scan();
+  delete scanner;
+
+  if (rc != RC::RECORD_EOF) {
+    LOG_WARN("Failed to scan records");
+    return rc;
+  }
+
+  // 使用 visit_record 更新每条记录
+  for (Record &new_record : records_to_update) {
+    rc = visit_record(new_record.rid(), [&new_record, this](Record &record) {
+      // 更新记录数据
+      memcpy(record.data(), new_record.data(), new_record.len());
+      return true;  // 返回 true 表示需要更新
+    });
+
+    if (rc != RC::SUCCESS) {
+      LOG_WARN("Failed to update record at rid=%s", new_record.rid().to_string().c_str());
+      return rc;
+    }
+  }
+
+  LOG_INFO("Migrated %d records for modify column '%s', old_len=%d, new_len=%d", records_to_update.size(), field_name,
+      old_field->len(), new_field->len());
+  return RC::SUCCESS;
+}
+

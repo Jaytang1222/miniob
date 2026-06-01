@@ -67,6 +67,12 @@ UnboundAggregateExpr *create_aggregate_expression(const char *aggregate_name,
         BY
         CREATE
         DROP
+        ALTER
+        ADD
+        COLUMN
+        RENAME
+        TO
+        MODIFY
         GROUP
         TABLE
         TABLES
@@ -188,6 +194,7 @@ UnboundAggregateExpr *create_aggregate_expression(const char *aggregate_name,
 %type <sql_node>            create_table_stmt
 %type <sql_node>            drop_table_stmt
 %type <sql_node>            analyze_table_stmt
+%type <sql_node>            alter_table_stmt
 %type <sql_node>            show_tables_stmt
 %type <sql_node>            desc_table_stmt
 %type <sql_node>            create_index_stmt
@@ -226,6 +233,7 @@ command_wrapper:
   | create_table_stmt
   | drop_table_stmt
   | analyze_table_stmt
+  | alter_table_stmt
   | show_tables_stmt
   | desc_table_stmt
   | create_index_stmt
@@ -286,6 +294,52 @@ analyze_table_stmt:  /* analyze table 语法的语法解析树*/
     ANALYZE TABLE ID {
       $$ = new ParsedSqlNode(SCF_ANALYZE_TABLE);
       $$->analyze_table.relation_name = $3;
+    }
+    ;
+
+alter_table_stmt:    /* alter table 语句的语法解析树 */
+    ALTER TABLE ID ADD COLUMN attr_def
+    {
+      $$ = new ParsedSqlNode(SCF_ALTER_TABLE);
+      $$->alter_table.relation_name = $3;
+      $$->alter_table.action = AlterTableAction::ADD_COLUMN;
+      $$->alter_table.attr_info = *$6;
+      delete $6;
+    }
+    | ALTER TABLE ID DROP COLUMN ID
+    {
+      $$ = new ParsedSqlNode(SCF_ALTER_TABLE);
+      $$->alter_table.relation_name = $3;
+      $$->alter_table.action = AlterTableAction::DROP_COLUMN;
+      $$->alter_table.old_attr_name = $6;
+    }
+    | ALTER TABLE ID RENAME COLUMN ID TO ID
+    {
+      $$ = new ParsedSqlNode(SCF_ALTER_TABLE);
+      $$->alter_table.relation_name = $3;
+      $$->alter_table.action = AlterTableAction::RENAME_COLUMN;
+      $$->alter_table.old_attr_name = $6;
+      $$->alter_table.new_attr_name = $8;
+    }
+    | ALTER TABLE ID MODIFY COLUMN ID type LBRACE number RBRACE
+    {
+      $$ = new ParsedSqlNode(SCF_ALTER_TABLE);
+      $$->alter_table.relation_name = $3;
+      $$->alter_table.action = AlterTableAction::MODIFY_COLUMN;
+      $$->alter_table.old_attr_name = $6;
+      $$->alter_table.attr_info.type = (AttrType)$7;
+      $$->alter_table.attr_info.name = $6;
+      $$->alter_table.attr_info.length = $9;
+    }
+    | ALTER TABLE ID MODIFY COLUMN ID type
+    {
+      $$ = new ParsedSqlNode(SCF_ALTER_TABLE);
+      $$->alter_table.relation_name = $3;
+      $$->alter_table.action = AlterTableAction::MODIFY_COLUMN;
+      $$->alter_table.old_attr_name = $6;
+      $$->alter_table.attr_info.type = (AttrType)$7;
+      $$->alter_table.attr_info.name = $6;
+      $$->alter_table.attr_info.length = 4;  // 默认长度
     }
     ;
 

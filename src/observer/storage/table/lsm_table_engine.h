@@ -45,6 +45,7 @@ public:
   RC visit_record(const RID &rid, function<bool(Record &)> visitor) override { return RC::UNIMPLEMENTED; }
   // TODO:
   RC     sync() override { return RC::SUCCESS; }
+  RC     rebuild_data_file() override { return RC::UNIMPLEMENTED; }
   Index *find_index(const char *index_name) const override { return nullptr; }
   Index *find_index_by_field(const char *field_name) const override { return nullptr; }
   RC     open() override;

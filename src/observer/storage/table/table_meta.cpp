@@ -360,3 +360,128 @@ void TableMeta::desc(ostream &os) const
   }
   os << ')' << endl;
 }
+
+
+// ALTER TABLE 相关方法实现
+
+RC TableMeta::add_field(const FieldMeta &field)
+{
+  // 检查字段是否已存在
+  if (this->field(field.name()) != nullptr) {
+    LOG_WARN("Field '%s' already exists in table '%s'", field.name(), name_.c_str());
+    return RC::EXIST;
+  }
+
+  // 计算新字段的偏移量（在当前记录末尾）
+  int new_offset = record_size_;
+
+  // 创建新的 FieldMeta，使用正确的偏移量和 field_id
+  int new_field_id = static_cast<int>(fields_.size()) - sys_field_num();
+  FieldMeta new_field(field.name(), field.type(), new_offset, field.len(), field.visible(), new_field_id);
+
+  // 添加到字段列表
+  fields_.push_back(new_field);
+
+  // 更新记录大小
+  record_size_ += field.len();
+
+  LOG_INFO("Added field '%s' to table '%s', new record size=%d", field.name(), name_.c_str(), record_size_);
+  return RC::SUCCESS;
+}
+
+RC TableMeta::drop_field(const char *field_name)
+{
+  // 查找字段
+  auto it = find_if(fields_.begin(), fields_.end(), [field_name](const FieldMeta &f) {
+    return strcmp(f.name(), field_name) == 0;
+  });
+
+  if (it == fields_.end()) {
+    LOG_WARN("Field '%s' does not exist in table '%s'", field_name, name_.c_str());
+    return RC::SCHEMA_FIELD_NOT_EXIST;
+  }
+
+  int dropped_field_len = it->len();
+  int dropped_field_offset = it->offset();
+
+  // 删除字段
+  fields_.erase(it);
+
+  // 更新后续字段的偏移量
+  for (FieldMeta &field : fields_) {
+    if (field.offset() > dropped_field_offset) {
+      // 需要重新初始化 FieldMeta 以更新偏移量
+      int new_offset = field.offset() - dropped_field_len;
+      field = FieldMeta(field.name(), field.type(), new_offset, field.len(), field.visible(), field.field_id());
+    }
+  }
+
+  // 更新记录大小
+  record_size_ -= dropped_field_len;
+
+  LOG_INFO("Dropped field '%s' from table '%s', new record size=%d", field_name, name_.c_str(), record_size_);
+  return RC::SUCCESS;
+}
+
+RC TableMeta::rename_field(const char *old_name, const char *new_name)
+{
+  // 查找旧字段
+  auto it = find_if(fields_.begin(), fields_.end(), [old_name](const FieldMeta &f) {
+    return strcmp(f.name(), old_name) == 0;
+  });
+
+  if (it == fields_.end()) {
+    LOG_WARN("Field '%s' does not exist in table '%s'", old_name, name_.c_str());
+    return RC::SCHEMA_FIELD_NOT_EXIST;
+  }
+
+  // 检查新字段名是否已存在
+  if (this->field(new_name) != nullptr) {
+    LOG_WARN("Field '%s' already exists in table '%s'", new_name, name_.c_str());
+    return RC::EXIST;
+  }
+
+  // 重命名字段（重新初始化 FieldMeta）
+  *it = FieldMeta(new_name, it->type(), it->offset(), it->len(), it->visible(), it->field_id());
+
+  LOG_INFO("Renamed field '%s' to '%s' in table '%s'", old_name, new_name, name_.c_str());
+  return RC::SUCCESS;
+}
+
+RC TableMeta::modify_field(const char *field_name, const FieldMeta &new_field)
+{
+  // 查找字段
+  auto it = find_if(fields_.begin(), fields_.end(), [field_name](const FieldMeta &f) {
+    return strcmp(f.name(), field_name) == 0;
+  });
+
+  if (it == fields_.end()) {
+    LOG_WARN("Field '%s' does not exist in table '%s'", field_name, name_.c_str());
+    return RC::SCHEMA_FIELD_NOT_EXIST;
+  }
+
+  int old_len = it->len();
+  int new_len = new_field.len();
+  int len_diff = new_len - old_len;
+
+  // 修改字段类型和长度
+  *it = FieldMeta(new_field.name(), new_field.type(), it->offset(), new_len, it->visible(), it->field_id());
+
+  // 如果长度发生变化，需要更新后续字段的偏移量
+  if (len_diff != 0) {
+    int modified_field_offset = it->offset();
+    for (FieldMeta &field : fields_) {
+      if (field.offset() > modified_field_offset) {
+        int new_offset = field.offset() + len_diff;
+        field = FieldMeta(field.name(), field.type(), new_offset, field.len(), field.visible(), field.field_id());
+      }
+    }
+
+    // 更新记录大小
+    record_size_ += len_diff;
+  }
+
+  LOG_INFO("Modified field '%s' in table '%s', new type=%d, new length=%d, new record size=%d",
+           field_name, name_.c_str(), static_cast<int>(new_field.type()), new_len, record_size_);
+  return RC::SUCCESS;
+}

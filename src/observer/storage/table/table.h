@@ -131,6 +131,18 @@ public:
   Index *find_index(const char *index_name) const;
   Index *find_index_by_field(const char *field_name) const;
 
+  // ALTER TABLE 相关方法
+  RC alter_table_add_column(const FieldMeta &field_meta);
+  RC alter_table_drop_column(const char *field_name);
+  RC alter_table_rename_column(const char *old_name, const char *new_name);
+  RC alter_table_modify_column(const char *field_name, const FieldMeta &new_field_meta);
+
+private:
+  // ALTER TABLE 数据迁移辅助方法
+  RC migrate_data_for_add_column(const FieldMeta &new_field);
+  RC migrate_data_for_drop_column(const class TableMeta &old_meta);
+  RC migrate_data_for_modify_column(const class TableMeta &old_meta, const char *field_name);
+
 private:
   Db       *db_ = nullptr;
   TableMeta table_meta_;
