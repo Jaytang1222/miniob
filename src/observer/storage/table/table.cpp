@@ -259,6 +259,12 @@ RC Table::set_value_to_record(char *record_data, const Value &value, const Field
     if (copy_len > data_len) {
       copy_len = data_len + 1;
     }
+  } else if (field->type() == AttrType::VECTORS) {
+    if (data_len != copy_len || value.data() == nullptr) {
+      LOG_WARN("invalid vector value length. field=%s, expected=%zu, actual=%zu",
+          field->name(), copy_len, data_len);
+      return RC::SCHEMA_FIELD_TYPE_MISMATCH;
+    }
   }
   memcpy(record_data + field->offset(), value.data(), copy_len);
   return RC::SUCCESS;
@@ -277,6 +283,12 @@ RC Table::get_chunk_scanner(ChunkFileScanner &scanner, Trx *trx, ReadWriteMode m
 RC Table::create_index(Trx *trx, const FieldMeta *field_meta, const char *index_name)
 {
   return engine_->create_index(trx, field_meta, index_name);
+}
+
+RC Table::create_vector_index(Trx *trx, const FieldMeta *field_meta, const char *index_name,
+    const char *index_type, const char *distance, int lists, int probes)
+{
+  return engine_->create_vector_index(trx, field_meta, index_name, index_type, distance, lists, probes);
 }
 
 RC Table::delete_record(const Record &record)

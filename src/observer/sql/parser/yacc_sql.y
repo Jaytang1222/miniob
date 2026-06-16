@@ -73,6 +73,14 @@ UnboundAggregateExpr *create_aggregate_expression(const char *aggregate_name,
         INDEX
         CALC
         SELECT
+        AS
+        ORDER
+        LIMIT
+        WITH
+        TYPE
+        DISTANCE
+        LISTS
+        PROBES
         DESC
         SHOW
         SYNC
@@ -89,6 +97,7 @@ UnboundAggregateExpr *create_aggregate_expression(const char *aggregate_name,
         STRING_T
         FLOAT_T
         VECTOR_T
+        STRING_TO_VECTOR
         HELP
         EXIT
         DOT //QUOTE
@@ -159,6 +168,7 @@ UnboundAggregateExpr *create_aggregate_expression(const char *aggregate_name,
 
 /** type 定义了各种解析后的结果输出的是什么类型。类型对应了 union 中的定义的成员变量名称 **/
 %type <number>              type
+%type <number>              limit
 %type <condition>           condition
 %type <value>               value
 %type <number>              number
@@ -175,9 +185,12 @@ UnboundAggregateExpr *create_aggregate_expression(const char *aggregate_name,
 %type <key_list>            attr_list
 %type <relation_list>       rel_list
 %type <expression>          expression
+%type <expression>          select_expression
 %type <expression>          aggregate_expression
 %type <expression_list>     expression_list
+%type <expression_list>     select_expression_list
 %type <expression_list>     group_by
+%type <expression_list>     order_by
 %type <cstring>             fields_terminated_by
 %type <cstring>             enclosed_by
 %type <sql_node>            calc_stmt
@@ -311,6 +324,19 @@ create_index_stmt:    /*create index 语句的语法解析树*/
       create_index.relation_name = $5;
       create_index.attribute_name = $7;
     }
+    | CREATE VECTOR_T INDEX ID ON ID LBRACE ID RBRACE WITH LBRACE TYPE EQ ID COMMA DISTANCE EQ ID COMMA LISTS EQ number COMMA PROBES EQ number RBRACE
+    {
+      $$ = new ParsedSqlNode(SCF_CREATE_INDEX);
+      CreateIndexSqlNode &create_index = $$->create_index;
+      create_index.is_vector_index = true;
+      create_index.index_name = $4;
+      create_index.relation_name = $6;
+      create_index.attribute_name = $8;
+      create_index.index_type = $14;
+      create_index.distance = $18;
+      create_index.lists = $22;
+      create_index.probes = $26;
+    }
     ;
 
 drop_index_stmt:      /*drop index 语句的语法解析树*/
@@ -358,7 +384,18 @@ attr_def_list:
     ;
     
 attr_def:
-    ID type LBRACE number RBRACE 
+    ID VECTOR_T LBRACE number RBRACE
+    {
+      $$ = new AttrInfoSqlNode;
+      $$->type = AttrType::VECTORS;
+      $$->name = $1;
+      if ($4 <= 0 || $4 > VECTOR_MAX_DIM) {
+        yyerror(&@$, sql_string, sql_result, scanner, "vector dimension must be between 1 and 16383");
+        YYERROR;
+      }
+      $$->length = $4 * VECTOR_ELEMENT_SIZE;
+    }
+    | ID type LBRACE number RBRACE
     {
       $$ = new AttrInfoSqlNode;
       $$->type = (AttrType)$2;
@@ -370,7 +407,16 @@ attr_def:
       $$ = new AttrInfoSqlNode;
       $$->type = (AttrType)$2;
       $$->name = $1;
-      $$->length = 4;
+      if ($$->type == AttrType::VECTORS) {
+        $$->length = VECTOR_DEFAULT_DIM * VECTOR_ELEMENT_SIZE;
+      } else {
+        $$->length = 4;
+      }
+    }
+    | ID VECTOR_T LBRACE RBRACE
+    {
+      yyerror(&@$, sql_string, sql_result, scanner, "vector dimension cannot be empty");
+      YYERROR;
     }
     ;
 number:
@@ -446,6 +492,23 @@ value:
       $$ = new Value(tmp);
       free(tmp);
     }
+    | STRING_TO_VECTOR LBRACE value RBRACE {
+      if ($3->attr_type() != AttrType::CHARS) {
+        yyerror(&@$, sql_string, sql_result, scanner, "STRING_TO_VECTOR argument must be a string");
+        delete $3;
+        YYERROR;
+      }
+
+      $$ = new Value;
+      $$->set_vector_from_str($3->get_string().c_str());
+      if ($$->attr_type() != AttrType::VECTORS || $$->length() <= 0 || $$->length() % VECTOR_ELEMENT_SIZE != 0) {
+        yyerror(&@$, sql_string, sql_result, scanner, "invalid vector string");
+        delete $$;
+        delete $3;
+        YYERROR;
+      }
+      delete $3;
+    }
     ;
 storage_format:
     /* empty */
@@ -483,7 +546,7 @@ update_stmt:      /*  update 语句的语法解析树*/
     }
     ;
 select_stmt:        /*  select 语句的语法解析树*/
-    SELECT expression_list FROM rel_list where group_by
+    SELECT select_expression_list FROM rel_list where group_by order_by limit
     {
       $$ = new ParsedSqlNode(SCF_SELECT);
       if ($2 != nullptr) {
@@ -505,6 +568,13 @@ select_stmt:        /*  select 语句的语法解析树*/
         $$->selection.group_by.swap(*$6);
         delete $6;
       }
+
+      if ($7 != nullptr) {
+        $$->selection.order_by.swap(*$7);
+        delete $7;
+      }
+
+      $$->selection.limit = $8;
     }
     ;
 calc_stmt:
@@ -532,6 +602,36 @@ expression_list:
       $$->emplace($$->begin(), $1);
     }
     ;
+
+select_expression_list:
+    select_expression
+    {
+      $$ = new vector<unique_ptr<Expression>>;
+      $$->emplace_back($1);
+    }
+    | select_expression COMMA select_expression_list
+    {
+      if ($3 != nullptr) {
+        $$ = $3;
+      } else {
+        $$ = new vector<unique_ptr<Expression>>;
+      }
+      $$->emplace($$->begin(), $1);
+    }
+    ;
+
+select_expression:
+    expression
+    {
+      $$ = $1;
+    }
+    | expression AS ID
+    {
+      $$ = $1;
+      $$->set_name($3);
+    }
+    ;
+
 expression:
     expression '+' expression {
       $$ = create_arithmetic_expression(ArithmeticExpr::Type::ADD, $1, $3, sql_string, &@$);
@@ -568,6 +668,26 @@ expression:
     }
     | aggregate_expression {
       $$ = $1;
+    }
+    | STRING_TO_VECTOR LBRACE expression RBRACE {
+      vector<unique_ptr<Expression>> args;
+      args.emplace_back($3);
+      auto func_expr = new FunctionExpr("STRING_TO_VECTOR", std::move(args));
+      func_expr->set_name(token_name(sql_string, &@$));
+      $$ = func_expr;
+    }
+    | DISTANCE LBRACE expression_list RBRACE {
+      auto func_expr = new FunctionExpr("DISTANCE", std::move(*$3));
+      func_expr->set_name(token_name(sql_string, &@$));
+      $$ = func_expr;
+      delete $3;
+    }
+    | ID LBRACE expression_list RBRACE {
+      // 函数调用,支持多个参数
+      auto func_expr = new FunctionExpr($1, std::move(*$3));
+      func_expr->set_name(token_name(sql_string, &@$));
+      $$ = func_expr;
+      delete $3;
     }
     ;
 
@@ -706,6 +826,26 @@ group_by:
       // group by 的表达式范围与select查询值的表达式范围是不同的，比如group by不支持 *
       // 但是这里没有处理。
       $$ = $3;
+    }
+    ;
+order_by:
+    /* empty */
+    {
+      $$ = nullptr;
+    }
+    | ORDER BY expression_list
+    {
+      $$ = $3;
+    }
+    ;
+limit:
+    /* empty */
+    {
+      $$ = -1;
+    }
+    | LIMIT number
+    {
+      $$ = $2;
     }
     ;
 load_data_stmt:

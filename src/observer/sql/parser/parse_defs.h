@@ -27,6 +27,15 @@ class Expression;
  */
 
 /**
+ * @brief 向量类型相关常量定义
+ * @ingroup SQLParser
+ * @details 使用宏定义以便在yacc文件中使用
+ */
+#define VECTOR_DEFAULT_DIM 2048      ///< 向量默认维度
+#define VECTOR_MAX_DIM     16383     ///< 向量最大维度
+#define VECTOR_ELEMENT_SIZE 4        ///< 向量单个元素大小(float,4字节)
+
+/**
  * @brief 描述一个属性
  * @ingroup SQLParser
  * @details 属性，或者说字段(column, field)
@@ -92,6 +101,8 @@ struct SelectSqlNode
   vector<string>                 relations;    ///< 查询的表
   vector<ConditionSqlNode>       conditions;   ///< 查询条件，使用AND串联起来多个条件
   vector<unique_ptr<Expression>> group_by;     ///< group by clause
+  vector<unique_ptr<Expression>> order_by;     ///< order by clause
+  int                            limit = -1;   ///< limit clause, -1 means unlimited
 };
 
 /**
@@ -192,6 +203,11 @@ struct CreateIndexSqlNode
   string index_name;      ///< Index name
   string relation_name;   ///< Relation name
   string attribute_name;  ///< Attribute name
+  bool   is_vector_index = false;
+  string index_type;
+  string distance;
+  int    lists  = 1;
+  int    probes = 1;
 };
 
 /**

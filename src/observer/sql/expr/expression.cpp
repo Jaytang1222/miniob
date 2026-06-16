@@ -15,6 +15,9 @@ See the Mulan PSL v2 for more details. */
 #include "sql/expr/expression.h"
 #include "sql/expr/tuple.h"
 #include "sql/expr/arithmetic_operator.hpp"
+#include "common/lang/limits.h"
+#include <algorithm>
+#include <math.h>
 
 using namespace std;
 
@@ -142,8 +145,31 @@ ComparisonExpr::~ComparisonExpr() {}
 RC ComparisonExpr::compare_value(const Value &left, const Value &right, bool &result) const
 {
   RC  rc         = RC::SUCCESS;
+
+  // VECTOR类型只能做等值比较,不能与其他类型比较
+  if (left.attr_type() == AttrType::VECTORS || right.attr_type() == AttrType::VECTORS) {
+    // 两边必须都是VECTOR类型
+    if (left.attr_type() != AttrType::VECTORS || right.attr_type() != AttrType::VECTORS) {
+      LOG_WARN("VECTOR type can only be compared with VECTOR type");
+      return RC::INVALID_ARGUMENT;
+    }
+
+    // VECTOR只支持等值比较
+    if (comp_ != EQUAL_TO && comp_ != NOT_EQUAL) {
+      LOG_WARN("VECTOR type only supports EQUAL_TO and NOT_EQUAL comparison");
+      return RC::INVALID_ARGUMENT;
+    }
+  }
+
   int cmp_result = left.compare(right);
-  result         = false;
+
+  // 如果compare返回INT32_MAX,表示不支持的比较
+  if (cmp_result == INT32_MAX) {
+    LOG_WARN("unsupported comparison between types");
+    return RC::INVALID_ARGUMENT;
+  }
+
+  result = false;
   switch (comp_) {
     case EQUAL_TO: {
       result = (0 == cmp_result);
@@ -627,4 +653,314 @@ RC AggregateExpr::type_from_string(const char *type_str, AggregateExpr::Type &ty
     rc = RC::INVALID_ARGUMENT;
   }
   return rc;
+}
+
+/////////////////////////////////////////////////////////////////////////////////
+// FunctionExpr
+
+static bool is_function_name(const string &func_name, const char *name)
+{
+  return 0 == strcasecmp(func_name.c_str(), name);
+}
+
+static bool is_vector_value(const Value &value)
+{
+  return value.attr_type() == AttrType::VECTORS && value.data() != nullptr &&
+         value.length() > 0 && value.length() % static_cast<int>(sizeof(float)) == 0;
+}
+
+enum class VectorDistanceMethod
+{
+  EUCLIDEAN,
+  COSINE,
+  DOT,
+};
+
+static RC parse_distance_method(const string &method_name, VectorDistanceMethod &method)
+{
+  if (0 == strcasecmp(method_name.c_str(), "EUCLIDEAN") ||
+      0 == strcasecmp(method_name.c_str(), "L2") ||
+      0 == strcasecmp(method_name.c_str(), "L2_DISTANCE")) {
+    method = VectorDistanceMethod::EUCLIDEAN;
+    return RC::SUCCESS;
+  }
+
+  if (0 == strcasecmp(method_name.c_str(), "COSINE") ||
+      0 == strcasecmp(method_name.c_str(), "COSINE_DISTANCE")) {
+    method = VectorDistanceMethod::COSINE;
+    return RC::SUCCESS;
+  }
+
+  if (0 == strcasecmp(method_name.c_str(), "DOT") ||
+      0 == strcasecmp(method_name.c_str(), "INNER_PRODUCT")) {
+    method = VectorDistanceMethod::DOT;
+    return RC::SUCCESS;
+  }
+
+  LOG_WARN("unsupported vector distance method: %s", method_name.c_str());
+  return RC::INVALID_ARGUMENT;
+}
+
+static RC distance_method_from_function(const string &func_name, VectorDistanceMethod &method)
+{
+  if (is_function_name(func_name, "L2_DISTANCE")) {
+    method = VectorDistanceMethod::EUCLIDEAN;
+    return RC::SUCCESS;
+  }
+
+  if (is_function_name(func_name, "COSINE_DISTANCE")) {
+    method = VectorDistanceMethod::COSINE;
+    return RC::SUCCESS;
+  }
+
+  if (is_function_name(func_name, "INNER_PRODUCT")) {
+    method = VectorDistanceMethod::DOT;
+    return RC::SUCCESS;
+  }
+
+  return RC::INVALID_ARGUMENT;
+}
+
+static RC calc_vector_distance(const Value &left, const Value &right, VectorDistanceMethod method, Value &result)
+{
+  if (!is_vector_value(left) || !is_vector_value(right)) {
+    LOG_WARN("vector distance arguments must be vectors");
+    return RC::INVALID_ARGUMENT;
+  }
+
+  if (left.length() != right.length()) {
+    LOG_WARN("vector distance arguments have different dimensions. left=%d, right=%d", left.length(), right.length());
+    return RC::INVALID_ARGUMENT;
+  }
+
+  const int    dim        = left.length() / static_cast<int>(sizeof(float));
+  const float *left_data  = reinterpret_cast<const float *>(left.data());
+  const float *right_data = reinterpret_cast<const float *>(right.data());
+
+  double dot = 0.0;
+  double left_norm = 0.0;
+  double right_norm = 0.0;
+  double squared_l2 = 0.0;
+
+  for (int i = 0; i < dim; i++) {
+    const double left_val = left_data[i];
+    const double right_val = right_data[i];
+    dot += left_val * right_val;
+    left_norm += left_val * left_val;
+    right_norm += right_val * right_val;
+
+    const double diff = left_val - right_val;
+    squared_l2 += diff * diff;
+  }
+
+  float distance = 0.0F;
+  switch (method) {
+    case VectorDistanceMethod::EUCLIDEAN: {
+      distance = static_cast<float>(sqrt(squared_l2));
+    } break;
+
+    case VectorDistanceMethod::COSINE: {
+      if (left_norm <= 0.0 || right_norm <= 0.0) {
+        LOG_WARN("cosine distance is undefined for zero vector");
+        return RC::INVALID_ARGUMENT;
+      }
+      distance = static_cast<float>(1.0 - dot / (sqrt(left_norm) * sqrt(right_norm)));
+    } break;
+
+    case VectorDistanceMethod::DOT: {
+      distance = static_cast<float>(dot);
+    } break;
+  }
+
+  result.set_float(distance);
+  return RC::SUCCESS;
+}
+
+static RC calc_function_value(const string &func_name, const vector<Value> &arg_values, Value &value)
+{
+  if (is_function_name(func_name, "STRING_TO_VECTOR")) {
+    if (arg_values.size() != 1) {
+      LOG_WARN("STRING_TO_VECTOR requires exactly 1 argument");
+      return RC::INVALID_ARGUMENT;
+    }
+
+    const Value &arg_value = arg_values[0];
+    if (arg_value.attr_type() != AttrType::CHARS) {
+      LOG_WARN("STRING_TO_VECTOR argument must be a string");
+      return RC::INVALID_ARGUMENT;
+    }
+
+    value.set_vector_from_str(arg_value.get_string().c_str());
+    if (!is_vector_value(value)) {
+      LOG_WARN("failed to parse vector from string: %s", arg_value.get_string().c_str());
+      return RC::INVALID_ARGUMENT;
+    }
+
+    return RC::SUCCESS;
+  }
+
+  if (is_function_name(func_name, "VECTOR_TO_STRING")) {
+    if (arg_values.size() != 1) {
+      LOG_WARN("VECTOR_TO_STRING requires exactly 1 argument");
+      return RC::INVALID_ARGUMENT;
+    }
+
+    const Value &arg_value = arg_values[0];
+    if (!is_vector_value(arg_value)) {
+      LOG_WARN("VECTOR_TO_STRING argument must be a vector");
+      return RC::INVALID_ARGUMENT;
+    }
+
+    value.set_string(arg_value.to_string().c_str());
+    return RC::SUCCESS;
+  }
+
+  if (is_function_name(func_name, "DISTANCE")) {
+    if (arg_values.size() != 3) {
+      LOG_WARN("DISTANCE requires exactly 3 arguments");
+      return RC::INVALID_ARGUMENT;
+    }
+
+    const Value &left_value   = arg_values[0];
+    const Value &right_value  = arg_values[1];
+    const Value &method_value = arg_values[2];
+    if (method_value.attr_type() != AttrType::CHARS) {
+      LOG_WARN("DISTANCE method argument must be a string");
+      return RC::INVALID_ARGUMENT;
+    }
+
+    VectorDistanceMethod method;
+    RC rc = parse_distance_method(method_value.get_string(), method);
+    if (OB_FAIL(rc)) {
+      return rc;
+    }
+
+    return calc_vector_distance(left_value, right_value, method, value);
+  }
+
+  VectorDistanceMethod method;
+  if (OB_SUCC(distance_method_from_function(func_name, method))) {
+    if (arg_values.size() != 2) {
+      LOG_WARN("%s requires exactly 2 arguments", func_name.c_str());
+      return RC::INVALID_ARGUMENT;
+    }
+
+    return calc_vector_distance(arg_values[0], arg_values[1], method, value);
+  }
+
+  LOG_WARN("unknown function: %s", func_name.c_str());
+  return RC::UNIMPLEMENTED;
+}
+
+AttrType FunctionExpr::value_type() const
+{
+  if (is_function_name(func_name_, "STRING_TO_VECTOR")) {
+    return AttrType::VECTORS;
+  }
+
+  if (is_function_name(func_name_, "VECTOR_TO_STRING")) {
+    return AttrType::CHARS;
+  }
+
+  if (is_function_name(func_name_, "DISTANCE") ||
+      is_function_name(func_name_, "L2_DISTANCE") ||
+      is_function_name(func_name_, "COSINE_DISTANCE") ||
+      is_function_name(func_name_, "INNER_PRODUCT")) {
+    return AttrType::FLOATS;
+  }
+
+  return AttrType::UNDEFINED;
+}
+
+int FunctionExpr::value_length() const
+{
+  if (is_function_name(func_name_, "STRING_TO_VECTOR") ||
+      is_function_name(func_name_, "VECTOR_TO_STRING")) {
+    return -1;
+  }
+
+  if (value_type() == AttrType::FLOATS) {
+    return sizeof(float);
+  }
+
+  return -1;
+}
+
+RC FunctionExpr::get_value(const Tuple &tuple, Value &value) const
+{
+  vector<Value> arg_values;
+  arg_values.reserve(args_.size());
+  for (const unique_ptr<Expression> &arg : args_) {
+    Value arg_value;
+    RC rc = arg->get_value(tuple, arg_value);
+    if (OB_FAIL(rc)) {
+      return rc;
+    }
+    arg_values.emplace_back(std::move(arg_value));
+  }
+
+  return calc_function_value(func_name_, arg_values, value);
+}
+
+RC FunctionExpr::try_get_value(Value &value) const
+{
+  class EmptyTuple : public Tuple
+  {
+  public:
+    int cell_num() const override { return 0; }
+    RC cell_at(int, Value &) const override { return RC::INTERNAL; }
+    RC spec_at(int, TupleCellSpec &) const override { return RC::INTERNAL; }
+    RC find_cell(const TupleCellSpec &, Value &) const override { return RC::INTERNAL; }
+  };
+
+  EmptyTuple tuple;
+  return get_value(tuple, value);
+}
+
+RC FunctionExpr::get_column(Chunk &chunk, Column &column)
+{
+  vector<unique_ptr<Column>> arg_columns;
+  arg_columns.reserve(args_.size());
+  for (unique_ptr<Expression> &arg : args_) {
+    auto arg_column = make_unique<Column>();
+    RC rc = arg->get_column(chunk, *arg_column);
+    if (OB_FAIL(rc)) {
+      return rc;
+    }
+    arg_columns.emplace_back(std::move(arg_column));
+  }
+
+  vector<Value> values;
+  values.reserve(chunk.rows());
+
+  int attr_len = value_length();
+  for (int i = 0; i < chunk.rows(); i++) {
+    vector<Value> arg_values;
+    arg_values.reserve(arg_columns.size());
+    for (const unique_ptr<Column> &arg_column : arg_columns) {
+      arg_values.emplace_back(arg_column->get_value(i));
+    }
+
+    Value value;
+    RC rc = calc_function_value(func_name_, arg_values, value);
+    if (OB_FAIL(rc)) {
+      return rc;
+    }
+    attr_len = std::max(attr_len, value.length());
+    values.emplace_back(std::move(value));
+  }
+
+  if (attr_len <= 0) {
+    attr_len = 1;
+  }
+
+  column.init(value_type(), attr_len, chunk.rows());
+  for (const Value &value : values) {
+    RC rc = column.append_value(value);
+    if (OB_FAIL(rc)) {
+      return rc;
+    }
+  }
+
+  return RC::SUCCESS;
 }

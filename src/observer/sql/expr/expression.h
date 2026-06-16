@@ -47,6 +47,7 @@ enum class ExprType
   CONJUNCTION,  ///< 多个表达式使用同一种关系(AND或OR)来联结
   ARITHMETIC,   ///< 算术运算
   AGGREGATION,  ///< 聚合运算
+  FUNCTION,     ///< 函数表达式
 };
 
 /**
@@ -527,4 +528,44 @@ public:
 private:
   Type                   aggregate_type_;
   unique_ptr<Expression> child_;
+};
+
+/**
+ * @brief 函数表达式
+ * @ingroup Expression
+ */
+class FunctionExpr : public Expression
+{
+public:
+  FunctionExpr(const string &func_name, vector<unique_ptr<Expression>> args)
+      : func_name_(func_name), args_(std::move(args))
+  {}
+
+  virtual ~FunctionExpr() = default;
+
+  unique_ptr<Expression> copy() const override
+  {
+    vector<unique_ptr<Expression>> args_copy;
+    for (const auto &arg : args_) {
+      args_copy.emplace_back(arg->copy());
+    }
+    return make_unique<FunctionExpr>(func_name_, std::move(args_copy));
+  }
+
+  ExprType type() const override { return ExprType::FUNCTION; }
+
+  AttrType value_type() const override;
+  int      value_length() const override;
+
+  RC get_value(const Tuple &tuple, Value &value) const override;
+  RC try_get_value(Value &value) const override;
+  RC get_column(Chunk &chunk, Column &column) override;
+
+  const char *func_name() const { return func_name_.c_str(); }
+  const vector<unique_ptr<Expression>> &args() const { return args_; }
+  vector<unique_ptr<Expression>>       &args() { return args_; }
+
+private:
+  string                         func_name_;
+  vector<unique_ptr<Expression>> args_;
 };

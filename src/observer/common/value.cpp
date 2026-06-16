@@ -14,6 +14,7 @@ See the Mulan PSL v2 for more details. */
 
 #include "common/value.h"
 
+#include <ctype.h>
 #include "common/lang/comparator.h"
 #include "common/lang/exception.h"
 #include "common/lang/sstream.h"
@@ -37,7 +38,8 @@ Value::Value(const Value &other)
   this->length_    = other.length_;
   this->own_data_  = other.own_data_;
   switch (this->attr_type_) {
-    case AttrType::CHARS: {
+    case AttrType::CHARS:
+    case AttrType::VECTORS: {
       set_string_from_other(other);
     } break;
 
@@ -67,7 +69,8 @@ Value &Value::operator=(const Value &other)
   this->length_    = other.length_;
   this->own_data_  = other.own_data_;
   switch (this->attr_type_) {
-    case AttrType::CHARS: {
+    case AttrType::CHARS:
+    case AttrType::VECTORS: {
       set_string_from_other(other);
     } break;
 
@@ -97,6 +100,7 @@ void Value::reset()
 {
   switch (attr_type_) {
     case AttrType::CHARS:
+    case AttrType::VECTORS:
       if (own_data_ && value_.pointer_value_ != nullptr) {
         delete[] value_.pointer_value_;
         value_.pointer_value_ = nullptr;
@@ -127,6 +131,12 @@ void Value::set_data(char *data, int length)
     case AttrType::BOOLEANS: {
       value_.bool_value_ = *(int *)data != 0;
       length_            = length;
+    } break;
+    case AttrType::VECTORS: {
+      own_data_ = true;
+      value_.pointer_value_ = new char[length];
+      memcpy(value_.pointer_value_, data, length);
+      length_ = length;
     } break;
     default: {
       LOG_WARN("unknown data type: %d", attr_type_);
@@ -206,6 +216,9 @@ void Value::set_value(const Value &value)
     case AttrType::BOOLEANS: {
       set_boolean(value.get_boolean());
     } break;
+    case AttrType::VECTORS: {
+      set_vector(reinterpret_cast<const float *>(value.data()), value.length() / sizeof(float));
+    } break;
     default: {
       ASSERT(false, "got an invalid value type");
     } break;
@@ -214,18 +227,21 @@ void Value::set_value(const Value &value)
 
 void Value::set_string_from_other(const Value &other)
 {
-  ASSERT(attr_type_ == AttrType::CHARS, "attr type is not CHARS");
+  ASSERT(attr_type_ == AttrType::CHARS || attr_type_ == AttrType::VECTORS, "attr type is not CHARS or VECTORS");
   if (own_data_ && other.value_.pointer_value_ != nullptr && length_ != 0) {
-    this->value_.pointer_value_ = new char[this->length_ + 1];
+    this->value_.pointer_value_ = new char[this->length_ + (attr_type_ == AttrType::CHARS ? 1 : 0)];
     memcpy(this->value_.pointer_value_, other.value_.pointer_value_, this->length_);
-    this->value_.pointer_value_[this->length_] = '\0';
+    if (attr_type_ == AttrType::CHARS) {
+      this->value_.pointer_value_[this->length_] = '\0';
+    }
   }
 }
 
 char *Value::data() const
 {
   switch (attr_type_) {
-    case AttrType::CHARS: {
+    case AttrType::CHARS:
+    case AttrType::VECTORS: {
       return value_.pointer_value_;
     } break;
     default: {
@@ -348,4 +364,97 @@ bool Value::get_boolean() const
     }
   }
   return false;
+}
+
+void Value::set_vector(const float *data, int dim)
+{
+  reset();
+  if (data == nullptr || dim <= 0) {
+    LOG_WARN("invalid vector data. data=%p, dim=%d", data, dim);
+    return;
+  }
+  attr_type_ = AttrType::VECTORS;
+  own_data_ = true;
+  length_ = dim * sizeof(float);
+  value_.pointer_value_ = new char[length_];
+  memcpy(value_.pointer_value_, data, length_);
+}
+
+void Value::set_vector_from_str(const char *str)
+{
+  reset();
+  if (str == nullptr) {
+    LOG_WARN("vector string is null");
+    return;
+  }
+  
+  // 解析向量字符串 "[1.0, 2.0, 3.0]"
+  vector<float> vec_data;
+  const char* p = str;
+  
+  // 跳过空白字符
+  while (*p && isspace(*p)) p++;
+  
+  // 检查开始的'['
+  if (*p != '[') {
+    LOG_WARN("vector string must start with '['");
+    return;
+  }
+  p++;
+  
+  // 解析每个浮点数
+  while (*p) {
+    // 跳过空白字符
+    while (*p && isspace(*p)) p++;
+    
+    if (*p == ']') {
+      break;
+    }
+    
+    // 读取数字
+    char *endptr;
+    float val = strtof(p, &endptr);
+    if (endptr == p) {
+      LOG_WARN("failed to parse float from vector string");
+      return;
+    }
+    vec_data.push_back(val);
+    p = endptr;
+    
+    // 跳过空白字符
+    while (*p && isspace(*p)) p++;
+    
+    if (*p == ',') {
+      p++;
+      while (*p && isspace(*p)) p++;
+      if (*p == ']' || *p == '\0') {
+        LOG_WARN("missing vector value after comma");
+        return;
+      }
+    } else if (*p != ']') {
+      LOG_WARN("expected ',' or ']' in vector string");
+      return;
+    }
+  }
+  
+  // 检查结束的']'
+  if (*p != ']') {
+    LOG_WARN("vector string must end with ']'");
+    return;
+  }
+  p++;
+
+  // ']' 后只能有空白字符
+  while (*p && isspace(*p)) p++;
+  if (*p != '\0') {
+    LOG_WARN("unexpected characters after vector string");
+    return;
+  }
+  
+  // 设置向量数据
+  if (!vec_data.empty()) {
+    set_vector(vec_data.data(), vec_data.size());
+  } else {
+    LOG_WARN("vector string cannot be empty");
+  }
 }

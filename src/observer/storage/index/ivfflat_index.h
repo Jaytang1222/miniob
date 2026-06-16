@@ -11,6 +11,7 @@ See the Mulan PSL v2 for more details. */
 #pragma once
 
 #include "storage/index/index.h"
+#include "common/lang/vector.h"
 
 /**
  * @brief ivfflat 向量索引
@@ -22,28 +23,36 @@ public:
   IvfflatIndex(){};
   virtual ~IvfflatIndex() noexcept {};
 
-  RC create(Table *table, const char *file_name, const IndexMeta &index_meta, const FieldMeta &field_meta)
+  RC create(Table *table, const char *file_name, const IndexMeta &index_meta, const FieldMeta &field_meta) override;
+  RC open(Table *table, const char *file_name, const IndexMeta &index_meta, const FieldMeta &field_meta) override;
+
+  vector<RID> ann_search(const vector<float> &base_vector, size_t limit);
+
+  bool is_vector_index() override { return true; }
+
+  RC close();
+
+  RC insert_entry(const char *record, const RID *rid) override;
+  RC delete_entry(const char *record, const RID *rid) override;
+  IndexScanner *create_scanner(const char *, int, bool, const char *, int, bool) override { return nullptr; }
+
+  RC sync() override { return RC::SUCCESS; };
+
+private:
+  struct Entry
   {
-    return RC::UNIMPLEMENTED;
-  };
-  RC open(Table *table, const char *file_name, const IndexMeta &index_meta, const FieldMeta &field_meta)
-  {
-
-    return RC::UNIMPLEMENTED;
+    RID           rid;
+    vector<float> embedding;
   };
 
-  vector<RID> ann_search(const vector<float> &base_vector, size_t limit) { return vector<RID>(); }
-
-  RC close() { return RC::UNIMPLEMENTED; }
-
-  RC insert_entry(const char *record, const RID *rid) override { return RC::UNIMPLEMENTED; };
-  RC delete_entry(const char *record, const RID *rid) override { return RC::UNIMPLEMENTED; };
-
-  RC sync() override { return RC::UNIMPLEMENTED; };
+  RC    record_to_vector(const char *record, vector<float> &vector) const;
+  float distance(const vector<float> &left, const vector<float> &right) const;
 
 private:
   bool   inited_ = false;
   Table *table_  = nullptr;
   int    lists_  = 1;
   int    probes_ = 1;
+  string distance_type_;
+  vector<Entry> entries_;
 };

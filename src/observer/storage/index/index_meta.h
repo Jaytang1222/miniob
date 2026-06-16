@@ -36,10 +36,16 @@ public:
   IndexMeta() = default;
 
   RC init(const char *name, const FieldMeta &field);
+  RC init_vector(const char *name, const FieldMeta &field, const char *type, const char *distance, int lists, int probes);
 
 public:
   const char *name() const;
   const char *field() const;
+  const char *type() const;
+  const char *distance() const;
+  int         lists() const;
+  int         probes() const;
+  bool        is_vector_index() const;
 
   void desc(ostream &os) const;
 
@@ -50,4 +56,8 @@ public:
 protected:
   string name_;   // index's name
   string field_;  // field's name
+  string type_ = "BTREE";
+  string distance_;
+  int    lists_  = 1;
+  int    probes_ = 1;
 };

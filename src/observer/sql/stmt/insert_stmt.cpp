@@ -47,6 +47,30 @@ RC InsertStmt::create(Db *db, const InsertSqlNode &inserts, Stmt *&stmt)
     return RC::SCHEMA_FIELD_MISSING;
   }
 
+  // check field types and vector dimensions
+  const int sys_field_num = table_meta.sys_field_num();
+  for (int i = 0; i < value_num; i++) {
+    const FieldMeta *field_meta = table_meta.field(i + sys_field_num);
+    const Value &value = values[i];
+    
+    // 检查字段类型是否匹配
+    if (value.attr_type() != field_meta->type()) {
+      LOG_WARN("field type mismatch. field=%s, field_type=%s, value_type=%s",
+          field_meta->name(), attr_type_to_string(field_meta->type()), 
+          attr_type_to_string(value.attr_type()));
+      return RC::SCHEMA_FIELD_TYPE_MISMATCH;
+    }
+    
+    // 如果是VECTOR类型,检查维度
+    if (field_meta->type() == AttrType::VECTORS) {
+      if (value.length() != field_meta->len()) {
+        LOG_WARN("vector dimension mismatch. field=%s, expected_len=%d, actual_len=%d",
+            field_meta->name(), field_meta->len(), value.length());
+        return RC::SCHEMA_FIELD_TYPE_MISMATCH;
+      }
+    }
+  }
+
   // everything alright
   stmt = new InsertStmt(table, values, value_num);
   return RC::SUCCESS;

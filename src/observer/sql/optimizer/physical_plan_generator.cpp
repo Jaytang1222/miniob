@@ -29,6 +29,8 @@ See the Mulan PSL v2 for more details. */
 #include "sql/operator/insert_logical_operator.h"
 #include "sql/operator/insert_physical_operator.h"
 #include "sql/operator/join_logical_operator.h"
+#include "sql/operator/limit_logical_operator.h"
+#include "sql/operator/limit_physical_operator.h"
 #include "sql/operator/nested_loop_join_physical_operator.h"
 #include "sql/operator/predicate_logical_operator.h"
 #include "sql/operator/predicate_physical_operator.h"
@@ -37,14 +39,81 @@ See the Mulan PSL v2 for more details. */
 #include "sql/operator/project_vec_physical_operator.h"
 #include "sql/operator/table_get_logical_operator.h"
 #include "sql/operator/table_scan_physical_operator.h"
+#include "sql/operator/vector_index_scan_physical_operator.h"
 #include "sql/operator/group_by_logical_operator.h"
 #include "sql/operator/group_by_physical_operator.h"
 #include "sql/operator/hash_group_by_physical_operator.h"
 #include "sql/operator/scalar_group_by_physical_operator.h"
+#include "sql/operator/sort_logical_operator.h"
+#include "sql/operator/sort_physical_operator.h"
 #include "sql/operator/table_scan_vec_physical_operator.h"
 #include "sql/optimizer/physical_plan_generator.h"
+#include "storage/index/ivfflat_index.h"
+#include "storage/table/table.h"
+#include <string.h>
 
 using namespace std;
+
+static bool value_to_float_vector(const Value &value, vector<float> &vector_value)
+{
+  if (value.attr_type() != AttrType::VECTORS || value.data() == nullptr ||
+      value.length() <= 0 || value.length() % static_cast<int>(sizeof(float)) != 0) {
+    return false;
+  }
+
+  const int dim = value.length() / static_cast<int>(sizeof(float));
+  const float *data = reinterpret_cast<const float *>(value.data());
+  vector_value.assign(data, data + dim);
+  return true;
+}
+
+static bool is_distance_function(const FunctionExpr &func_expr)
+{
+  const char *func_name = func_expr.func_name();
+  return 0 == strcasecmp(func_name, "DISTANCE") ||
+         0 == strcasecmp(func_name, "L2_DISTANCE") ||
+         0 == strcasecmp(func_name, "COSINE_DISTANCE") ||
+         0 == strcasecmp(func_name, "INNER_PRODUCT");
+}
+
+static bool extract_vector_order_info(Expression &expr, FieldExpr *&field_expr, vector<float> &query_vector)
+{
+  if (expr.type() != ExprType::FUNCTION) {
+    return false;
+  }
+
+  auto &func_expr = static_cast<FunctionExpr &>(expr);
+  if (!is_distance_function(func_expr)) {
+    return false;
+  }
+
+  const vector<unique_ptr<Expression>> &args = func_expr.args();
+  if (args.size() < 2) {
+    return false;
+  }
+
+  auto try_pair = [&](Expression *left, Expression *right) -> bool {
+    if (left == nullptr || right == nullptr || left->type() != ExprType::FIELD) {
+      return false;
+    }
+
+    Value value;
+    if (right->try_get_value(value) != RC::SUCCESS) {
+      return false;
+    }
+
+    vector<float> tmp_vector;
+    if (!value_to_float_vector(value, tmp_vector)) {
+      return false;
+    }
+
+    field_expr = static_cast<FieldExpr *>(left);
+    query_vector = std::move(tmp_vector);
+    return true;
+  };
+
+  return try_pair(args[0].get(), args[1].get()) || try_pair(args[1].get(), args[0].get());
+}
 
 RC PhysicalPlanGenerator::create(LogicalOperator &logical_operator, unique_ptr<PhysicalOperator> &oper, Session* session)
 {
@@ -85,6 +154,14 @@ RC PhysicalPlanGenerator::create(LogicalOperator &logical_operator, unique_ptr<P
 
     case LogicalOperatorType::GROUP_BY: {
       return create_plan(static_cast<GroupByLogicalOperator &>(logical_operator), oper, session);
+    } break;
+
+    case LogicalOperatorType::SORT: {
+      return create_plan(static_cast<SortLogicalOperator &>(logical_operator), oper, session);
+    } break;
+
+    case LogicalOperatorType::LIMIT: {
+      return create_plan(static_cast<LimitLogicalOperator &>(logical_operator), oper, session);
     } break;
 
     default: {
@@ -240,6 +317,74 @@ RC PhysicalPlanGenerator::create_plan(ProjectLogicalOperator &project_oper, uniq
 
   LOG_TRACE("create a project physical operator");
   return rc;
+}
+
+RC PhysicalPlanGenerator::create_plan(SortLogicalOperator &sort_oper, unique_ptr<PhysicalOperator> &oper, Session *session)
+{
+  vector<unique_ptr<LogicalOperator>> &child_opers = sort_oper.children();
+  ASSERT(child_opers.size() == 1, "sort logical operator should have one child");
+
+  unique_ptr<PhysicalOperator> child_phy_oper;
+  RC rc = RC::SUCCESS;
+
+  FieldExpr *field_expr = nullptr;
+  vector<float> query_vector;
+  if (sort_oper.limit() >= 0 && !sort_oper.order_by_expressions().empty() &&
+      child_opers.front()->type() == LogicalOperatorType::TABLE_GET &&
+      extract_vector_order_info(*sort_oper.order_by_expressions().front(), field_expr, query_vector)) {
+    auto &table_get_oper = static_cast<TableGetLogicalOperator &>(*child_opers.front());
+    Table *table = table_get_oper.table();
+    if (field_expr != nullptr && field_expr->field().table() == table) {
+      Index *index = nullptr;
+      const TableMeta &table_meta = table->table_meta();
+      for (int i = 0; i < table_meta.index_num(); i++) {
+        const IndexMeta *index_meta = table_meta.index(i);
+        if (0 == strcmp(index_meta->field(), field_expr->field_name()) && index_meta->is_vector_index()) {
+          index = table->find_index(index_meta->name());
+          break;
+        }
+      }
+      if (index != nullptr && index->is_vector_index()) {
+        IvfflatIndex *ivfflat_index = dynamic_cast<IvfflatIndex *>(index);
+        if (ivfflat_index != nullptr) {
+          child_phy_oper = make_unique<VectorIndexScanPhysicalOperator>(
+              table, ivfflat_index, std::move(query_vector), sort_oper.limit());
+          LOG_TRACE("use vector index scan");
+        }
+      }
+    }
+  }
+
+  if (!child_phy_oper) {
+    rc = create(*child_opers.front(), child_phy_oper, session);
+    if (OB_FAIL(rc)) {
+      LOG_WARN("failed to create sort child physical operator. rc=%s", strrc(rc));
+      return rc;
+    }
+  }
+
+  auto sort_phy_oper = make_unique<SortPhysicalOperator>(std::move(sort_oper.order_by_expressions()), sort_oper.limit());
+  sort_phy_oper->add_child(std::move(child_phy_oper));
+  oper = std::move(sort_phy_oper);
+  return RC::SUCCESS;
+}
+
+RC PhysicalPlanGenerator::create_plan(LimitLogicalOperator &limit_oper, unique_ptr<PhysicalOperator> &oper, Session *session)
+{
+  vector<unique_ptr<LogicalOperator>> &child_opers = limit_oper.children();
+  ASSERT(child_opers.size() == 1, "limit logical operator should have one child");
+
+  unique_ptr<PhysicalOperator> child_phy_oper;
+  RC rc = create(*child_opers.front(), child_phy_oper, session);
+  if (OB_FAIL(rc)) {
+    LOG_WARN("failed to create limit child physical operator. rc=%s", strrc(rc));
+    return rc;
+  }
+
+  auto limit_phy_oper = make_unique<LimitPhysicalOperator>(limit_oper.limit());
+  limit_phy_oper->add_child(std::move(child_phy_oper));
+  oper = std::move(limit_phy_oper);
+  return RC::SUCCESS;
 }
 
 RC PhysicalPlanGenerator::create_plan(InsertLogicalOperator &insert_oper, unique_ptr<PhysicalOperator> &oper, Session* session)

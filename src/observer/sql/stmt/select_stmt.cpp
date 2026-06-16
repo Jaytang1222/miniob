@@ -31,6 +31,38 @@ SelectStmt::~SelectStmt()
   }
 }
 
+static RC bind_order_by_expression(ExpressionBinder &expression_binder,
+    unique_ptr<Expression> &expression,
+    const vector<unique_ptr<Expression>> &select_expressions,
+    vector<unique_ptr<Expression>> &bound_order_by)
+{
+  if (expression != nullptr && expression->type() == ExprType::UNBOUND_FIELD) {
+    auto unbound_field = static_cast<UnboundFieldExpr *>(expression.get());
+    if (is_blank(unbound_field->table_name())) {
+      for (const unique_ptr<Expression> &select_expr : select_expressions) {
+        if (0 == strcasecmp(unbound_field->field_name(), select_expr->name())) {
+          bound_order_by.emplace_back(select_expr->copy());
+          return RC::SUCCESS;
+        }
+      }
+    }
+  }
+
+  vector<unique_ptr<Expression>> bound_expressions;
+  RC rc = expression_binder.bind_expression(expression, bound_expressions);
+  if (OB_FAIL(rc)) {
+    return rc;
+  }
+
+  if (bound_expressions.size() != 1) {
+    LOG_WARN("invalid order by expression number after binding: %d", bound_expressions.size());
+    return RC::INVALID_ARGUMENT;
+  }
+
+  bound_order_by.emplace_back(std::move(bound_expressions[0]));
+  return RC::SUCCESS;
+}
+
 RC SelectStmt::create(Db *db, SelectSqlNode &select_sql, Stmt *&stmt)
 {
   if (nullptr == db) {
@@ -82,6 +114,15 @@ RC SelectStmt::create(Db *db, SelectSqlNode &select_sql, Stmt *&stmt)
     }
   }
 
+  vector<unique_ptr<Expression>> order_by_expressions;
+  for (unique_ptr<Expression> &expression : select_sql.order_by) {
+    RC rc = bind_order_by_expression(expression_binder, expression, bound_expressions, order_by_expressions);
+    if (OB_FAIL(rc)) {
+      LOG_INFO("bind order by expression failed. rc=%s", strrc(rc));
+      return rc;
+    }
+  }
+
   Table *default_table = nullptr;
   if (tables.size() == 1) {
     default_table = tables[0];
@@ -107,6 +148,8 @@ RC SelectStmt::create(Db *db, SelectSqlNode &select_sql, Stmt *&stmt)
   select_stmt->query_expressions_.swap(bound_expressions);
   select_stmt->filter_stmt_ = filter_stmt;
   select_stmt->group_by_.swap(group_by_expressions);
+  select_stmt->order_by_.swap(order_by_expressions);
+  select_stmt->limit_ = select_sql.limit;
   stmt                      = select_stmt;
   return RC::SUCCESS;
 }
