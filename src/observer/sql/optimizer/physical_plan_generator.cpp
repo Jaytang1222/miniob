@@ -350,6 +350,8 @@ RC PhysicalPlanGenerator::create_plan(SortLogicalOperator &sort_oper, unique_ptr
           child_phy_oper = make_unique<VectorIndexScanPhysicalOperator>(
               table, ivfflat_index, std::move(query_vector), sort_oper.limit());
           LOG_TRACE("use vector index scan");
+          oper = std::move(child_phy_oper);
+          return RC::SUCCESS;
         }
       }
     }

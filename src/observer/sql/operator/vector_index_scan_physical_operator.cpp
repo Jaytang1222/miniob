@@ -62,6 +62,19 @@ Tuple *VectorIndexScanPhysicalOperator::current_tuple()
   return &tuple_;
 }
 
+RC VectorIndexScanPhysicalOperator::tuple_schema(TupleSchema &schema) const
+{
+  if (table_ == nullptr) {
+    return RC::INVALID_ARGUMENT;
+  }
+
+  const vector<FieldMeta> *field_metas = table_->table_meta().field_metas();
+  for (const FieldMeta &field_meta : *field_metas) {
+    schema.append_cell(table_->name(), field_meta.name());
+  }
+  return RC::SUCCESS;
+}
+
 string VectorIndexScanPhysicalOperator::param() const
 {
   if (table_ == nullptr || index_ == nullptr) {

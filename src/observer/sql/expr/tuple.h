@@ -212,8 +212,14 @@ public:
   {
     const char *table_name = spec.table_name();
     const char *field_name = spec.field_name();
-    if (0 != strcmp(table_name, table_->name())) {
-      return RC::NOTFOUND;
+    const bool match_table = table_name == nullptr || table_name[0] == '\0' || 0 == strcmp(table_name, table_->name());
+
+    for (size_t i = 0; i < speces_.size(); ++i) {
+      const FieldExpr *field_expr = speces_[i];
+      const Field     &field      = field_expr->field();
+      if (match_table && 0 == strcmp(field_name, field.field_name())) {
+        return cell_at(i, cell);
+      }
     }
 
     for (size_t i = 0; i < speces_.size(); ++i) {
@@ -347,6 +353,20 @@ public:
     const int size = static_cast<int>(specs_.size());
     for (int i = 0; i < size; i++) {
       if (specs_[i].equals(spec)) {
+        cell = cells_[i];
+        return RC::SUCCESS;
+      }
+    }
+    for (int i = 0; i < size; i++) {
+      const bool match_table = spec.table_name() == nullptr || spec.table_name()[0] == '\0' ||
+                               0 == strcmp(spec.table_name(), specs_[i].table_name());
+      if (match_table && 0 == strcmp(spec.field_name(), specs_[i].field_name())) {
+        cell = cells_[i];
+        return RC::SUCCESS;
+      }
+    }
+    for (int i = 0; i < size; i++) {
+      if (0 == strcmp(spec.field_name(), specs_[i].field_name())) {
         cell = cells_[i];
         return RC::SUCCESS;
       }
